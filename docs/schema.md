@@ -39,7 +39,7 @@
   "itinerary": [
     { "day": 1, "date": "2026-01-01", "theme": "…", "area": "…",
       "items": [ { "poiId": "p01", "time": "09:00-12:00" } ],
-      "dailyRoute": { "mode": "driving", "distanceKm": 0, "durationMin": 0, "note": "由 route_fill.py 回填" },
+      "dailyRoute": { "api": "driving", "mode": "driving", "distanceKm": 0, "durationMin": 0, "note": "由 route_fill.py 回填" },
       "notes": "…" }
   ],
   "tips": {
@@ -61,4 +61,9 @@
 - **备选点约定**：`checked:false` 且不出现在任何 `itinerary.items` 里的 POI 只在「景点指南」展示为备选，可被用户在网站上加入某天
 - `geoQuery` / `geoFallback`（可选，pois/hotels/restaurants 通用）：`fill_geo.py` 按此关键词走高德 `/place/text`（citylimit 限定目的地）搜索回填坐标与 poiId；geoQuery 未命中时用 geoFallback，再失败按 `address` 走 `/geocode/geo` 兜底（此时无 poiId）
 - `meta.sources` 用于展示调研达标情况（videos ≥10、posts ≥20 为推荐线）
-- 缺失可选字段用空字符串/空数组，脚本均有容错
+- `dailyRoute.api`（枚举 `driving` / `walking` / `transit` / `manual`，可选但**强烈建议显式写**）：脚本不再靠 `mode` 里的中文「步行」猜交通方式；缺失时 `route_fill.py` / `export_routes.py` 默认**拒绝改写数据**并退出 1，需 `--allow-guess` 显式放行；`manual:true` 的天用人工 legs、不走 API
+- **必填 / 可选的容错口径（与 `build_site.py` 实现一致）**：
+  - 必填：`meta.destination`、`meta.days`、`meta.dates`（非空数组）、顶层 `itinerary` 与 `pois`（非空数组）。任一缺失或 JSON 损坏 → 脚本报错退出（stderr 指出**文件与字段**），不渲染半残页面。
+  - 可选：`meta` 其余字段（`slug`/`budget`/`pace`/`preferences`/`departureCity`/`travelers`…）、顶层 `restaurants`/`experiences`/`hotels`/`sources`、`tips` 及其子字段（`bookings`/`transportSchedules`/`weather.advice`/`packing`/`safety`/`customs`）。缺失时用空字符串 / 空数组默认值继续构建。
+  - 点位坐标：`pois`/`hotels`/`restaurants` 缺 `lng` 或 `lat` 时不崩溃，导航按钮降级为「🧭 待回填坐标」占位，地图数据里该点被跳过。
+  - `meta.slug` 缺失时，localStorage 行程 ID 退回文件名；「导入路线」面板无法精确匹配 `site/export/` 导出物，会打印警告并显示提示（不再静默列出所有行程的文件）。

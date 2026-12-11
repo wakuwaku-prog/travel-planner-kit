@@ -25,3 +25,8 @@ Thumbs.db
 # 数据导出物（可由 export_routes.py 重建）
 data/export/
 site/export/
+
+# 高德 API 响应缓存（可由脚本重建；缓存键是去掉 Key 的 URL，但响应体仍属本地派生数据）
+data/cache/
+*.bak
+*.tmp

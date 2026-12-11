@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""将 data/trips/trip-*.json 渲染成单文件/travel-site/site/index.html
+"""将 data/trips/trip-*.json 渲染成静态站：
+  site/index.html              —— meta.primary 的行程（无 primary 时取排序最后者）
+  site/<slug>-<出发日期>.html   —— 其余行程各一张独立页
 带高德 JS API 每日路线 + 一键高德导航。部署静态站即可用。
 """
 import json, os, glob, re, sys, urllib.parse
 
 SITE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "site")
 TRIP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "trips")
-AMAP_JKEY = os.environ.get("AMAP_JS_KEY", "2525e1aeef193f334882762b43b3b7ba")
+# 高德 JS API Key 只从环境变量读取；源码里不保留任何明文默认值。
+AMAP_JKEY = os.environ.get("AMAP_JS_KEY", "").strip()
+
+# 必填字段：缺失时 build_site.py 报错退出（指出文件与字段），避免渲染出半残页面
+REQUIRED_META = ("destination", "days", "dates")
+REQUIRED_TOP = ("itinerary", "pois")
 
 
 def route_url(mode="car"):
@@ -15,78 +22,124 @@ def route_url(mode="car"):
 
 
 def esc(s):
-    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    """HTML 转义：& < > " ' 全部转义（模板大量使用单引号属性，必须转义引号）。"""
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;").replace("'", "&#39;"))
+
+
+def _json_for_script(obj):
+    """json.dumps + 转义 < >，防止数据里的 </script> 闭合脚本块。"""
+    return json.dumps(obj, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+
+
+_SAFE_SCHEMES = ("http://", "https://")
+
+
+def _safe_url(u):
+    """href scheme 白名单：只允许 http/https；
+    其它（javascript: / data: / 相对路径 / 空）一律返回 None。"""
+    s = str(u or "").strip()
+    return s if s.lower().startswith(_SAFE_SCHEMES) else None
+
+
+def _src_link(s, maxlen=28, prefix=""):
+    """渲染一条来源链接；scheme 不在白名单内时降级为不可点击的纯文本并说明原因。"""
+    title = str(s.get("title") or s.get("id") or "")[:maxlen]
+    label = esc(prefix + title)
+    url = _safe_url(s.get("url"))
+    if url is None:
+        raw = str(s.get("url") or "").strip()
+        why = f"链接不是 http(s) 地址：{raw}" if raw else "该来源没有链接"
+        return f"<span class='srcdisabled' title='{esc(why)}'>{label}</span>"
+    return f"<a href='{esc(url)}' target='_blank' rel='noopener noreferrer'>{label}</a>"
 
 
 _NDAYS = 3  # 由 fill_demo 按行程天数覆盖；poi_card 用它生成「+D1/+D2/…」按钮
 
 
-def _nav_html(p, nav_base):
+def _nav_html(p, nav_base, cls="nav", label="🧭 高德导航", missing_label="🧭 待回填坐标"):
     """容错：缺坐标时不生成导航链接（fill_geo.py 未命中的点位不应导致建站崩溃）。"""
     if p.get("lng") and p.get("lat"):
-        to = f"{p['lng']},{p['lat']},{urllib.parse.quote(p['name'])}"
-        return f"<a class='nav' href='{nav_base.format(to=to)}' target='_blank'>🧭 高德导航</a>"
-    return "<span class='nav' style='background:#b9c2cc;cursor:not-allowed'>🧭 待回填坐标</span>"
+        to = f"{p['lng']},{p['lat']},{urllib.parse.quote(str(p.get('name', '')))}"
+        return (f"<a class='{esc(cls)}' href='{esc(nav_base.format(to=to))}' target='_blank' "
+                f"rel='noopener noreferrer'>{esc(label)}</a>")
+    return (f"<span class='{esc(cls)}' style='background:#b9c2cc;cursor:not-allowed'>"
+            f"{esc(missing_label)}</span>")
 
 
 def poi_card(p, nav_base):
     nd = globals().get("_NDAYS", 3)
+    pid = esc(p.get("id", ""))
     chips = "".join(
-        f"<button class='addbtn' data-pid='{p['id']}' data-day='{d}' type='button'>+D{d}</button>"
+        f"<button class='addbtn' data-pid='{pid}' data-day='{d}' type='button'>+D{d}</button>"
         for d in range(1, nd + 1))
-    srcs = "<br>".join([f"<a href='{s['url']}'>{s['title'][:28]}</a>" for s in p.get("sources", [])])
-    tags = " ".join(f"<span class='tag'>{esc(t)}</span>" for t in p.get("tags", []))
+    srcs = "<br>".join(_src_link(s, 28) for s in (p.get("sources") or []) if isinstance(s, dict))
+    raw_tags = p.get("tags")
+    tags_list = raw_tags if isinstance(raw_tags, list) else []
+    tags = " ".join(f"<span class='tag'>{esc(t)}</span>" for t in tags_list)
+    tag_text = " / ".join(tags_list) if isinstance(raw_tags, list) else raw_tags
+    meta = " · ".join(esc(x) for x in [p.get("openHours"), p.get("ticketPrice", "免费"), tag_text] if x)
     return f"""
-    <article class='poi' id='poi-{p['id']}' data-pid='{p['id']}' data-name='{esc(p['name'])}' data-lng='{p.get('lng','')}' data-lat='{p.get('lat','')}'>
+    <article class='poi' id='poi-{pid}' data-pid='{pid}' data-name='{esc(p.get('name',''))}' data-lng='{esc(p.get('lng',''))}' data-lat='{esc(p.get('lat',''))}'>
       <div class='addrow'><span class='addtip'>加入行程</span>{chips}</div>
-      <h3>{esc(p['name'])} <span class='src'>{esc(p.get('address',''))}</span></h3>
-      <div class='meta'>{" · ".join([x for x in [p.get('openHours'),p.get('ticketPrice','免费'), " / ".join(p.get('tags', [])) if isinstance(p.get('tags', []), list) else p.get('tags','')] if x])}</div>
+      <h3>{esc(p.get('name',''))} <span class='src'>{esc(p.get('address',''))}</span></h3>
+      <div class='meta'>{meta}</div>
       <p>{esc(p.get('notes',''))}</p>
       {tags}
       <div class='actions'>
         {_nav_html(p, nav_base)}
-        <a class='detail' target='_blank' data-poi='{p['id']}' href='javascript:;'>详情</a>
       </div>
       <div class='sources'>{srcs}</div>
     </article>"""
 
 
-def render(itinerary_by_day, pois_by_id, by_cat):
-    html = HTML_TEMPLATE
-    nav = route_url
-    # 逐日详情 + 地图初始化数据
-    day_blocks = []
-    map_days = {}
-    for day in itinerary_by_day.values():
-        items = day.get("items", [])
-        blocks = []
-        pts = []
-        for it in items:
-            pid = it.get("poiId")
-            p = pois_by_id.get(pid)
-            if not p:
-                continue
-            blocks.append(f"<li><b>{esc(it.get('time',''))}</b> {esc(p['name'])}<a class='nav-mini' href='{nav.format(to=f"{p['lng']},{p['lat']},{urllib.parse.quote(p['name'])}")}'>导航</a></li>")
-            if p.get("lat"):
-                pts.append({"lng": p["lng"], "lat": p["lat"], "name": p["name"], "id": pid})
-        map_days[day["day"]] = pts
-        day_blocks.append(f"""
-        <section class='daycard' id='day-{day['day']}' data-day='{day['day']}'>
-          <h2>DAY {day['day']} · {esc(day['date'])} <span class='theme'>{esc(day.get('theme',''))}</span></h2>
-          <ol class='poilist'>{''.join(blocks)}</ol>
-          <p class='routeinfo'>{esc(' · '.join([str(x) for x in [f"{day.get('dailyRoute',{}).get('distanceKm')} km", f"{day.get('dailyRoute',{}).get('durationMin')} min", day.get('dailyRoute',{}).get('mode')] if x]))})</p>
-          <p class='notes'>{esc(day.get('notes',''))}</p>
-        </section>""")
-    # 栏目列表
-    catblocks = {}
-    for cat in ("pois", "hotels", "restaurants", "experiences"):
-        objs = by_cat.get(cat, [])
-        catblocks[cat] = objs
-    html = html.replace("__DAYCARDS__", "\n".join(day_blocks))
-    html = html.replace("__MAPDAYS__", "null" if not map_days else ",\n".join(f"[{day}]:{pts}" for day, pts in map_days.items()) if False else json.dumps(map_days))
-    # TODO 简化:POIs / 其它栏目后续填; 先把卡片集中放在一个 containers
-    html = html.replace("__POIHTML__", "\n".join(poi_card(p, route_url()) for cat in ("pois", ) for p in catblocks.get(cat, [])))
-    return html
+def _read_meta(fpath):
+    """读一个 trip 文件的 meta；文件损坏或无 meta 时返回 {}。"""
+    try:
+        with open(fpath, encoding="utf-8") as fh:
+            return json.load(fh).get("meta") or {}
+    except Exception:
+        return {}
+
+
+def _render_order(fpath):
+    """多行程并存时的渲染顺序（决定 index.html 最终显示哪个行程）：
+      meta.primary=true 的最后渲染；否则按出发日期升序（日期最新者最后渲染胜出）。"""
+    meta = _read_meta(fpath)
+    return (1 if meta.get("primary") else 0, (meta.get("dates") or [""])[-1])
+
+
+def _wants_primary(fpath):
+    return bool(_read_meta(fpath).get("primary"))
+
+
+def _load_trip(fpath):
+    """读一个 trip JSON；JSON 损坏或缺必填字段时报错退出（指出文件与字段）。"""
+    try:
+        with open(fpath, encoding="utf-8") as fh:
+            trip = json.load(fh)
+    except Exception as e:
+        print(f"错误：行程文件无法解析：{fpath}（{type(e).__name__}: {e}）", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(trip, dict):
+        print(f"错误：行程文件顶层不是 JSON 对象：{fpath}", file=sys.stderr)
+        sys.exit(1)
+    meta = trip.get("meta")
+    if not isinstance(meta, dict):
+        print(f"错误：{fpath} 缺少必填字段 meta", file=sys.stderr)
+        sys.exit(1)
+    for field in REQUIRED_META:
+        if meta.get(field) in (None, "", [], {}):
+            print(f"错误：{fpath} 缺少必填字段 meta.{field}", file=sys.stderr)
+            sys.exit(1)
+    if not isinstance(meta.get("dates"), list) or not meta["dates"]:
+        print(f"错误：{fpath} 的必填字段 meta.dates 必须是非空数组", file=sys.stderr)
+        sys.exit(1)
+    for field in REQUIRED_TOP:
+        if not isinstance(trip.get(field), list) or not trip[field]:
+            print(f"错误：{fpath} 缺少必填字段 {field}（必须是非空数组）", file=sys.stderr)
+            sys.exit(1)
+    return trip
 
 
 HTML_TEMPLATE = """
@@ -178,7 +231,7 @@ ol.poilist b{color:var(--sea);white-space:nowrap;font-size:12.5px;margin-right:8
 /* ===== 行程编辑器：排序 / 跨天移动 ===== */
 .dayhead .resetbtn{flex:0 0 auto;align-self:center;margin-left:auto;border:1px solid var(--line);background:#fff;color:var(--ink-soft);border-radius:8px;font-size:12px;padding:3px 10px;cursor:pointer;transition:all .15s}
 .dayhead .resetbtn:hover{border-color:var(--dusk);color:var(--dusk)}
-.poilist li .drag{cursor:grab;color:#9db4bf;margin-right:2px;font-size:13px;user-select:none;touch-action:none}
+.poilist li .drag{cursor:grab;color:#5b7280;margin-right:2px;font-size:13px;user-select:none;touch-action:none}
 .poilist li.pdragging{opacity:.4;background:#eef6f9;border-radius:8px}
 .poilist li.dropbefore{box-shadow:inset 0 3px 0 var(--dusk)}
 .poilist li.empty{color:var(--ink-soft);font-size:13px;padding:12px 0 12px 26px}
@@ -211,6 +264,7 @@ ol.poilist b{color:var(--sea);white-space:nowrap;font-size:12.5px;margin-right:8
 .actions .nav[style*="b06ae0"]:hover{background:#7c3aed}
 .sources{font-size:12px;color:var(--ink-soft);padding-left:6px;margin-top:6px}
 .sources a{color:var(--sea);text-decoration:none;margin-right:8px}
+.srcdisabled{color:var(--ink-soft);margin-right:8px;border-bottom:1px dotted var(--ink-soft);cursor:not-allowed}
 
 /* ===== 地图 ===== */
 #mapwrap{position:sticky;top:70px;height:calc(100vh - 90px);min-height:420px;border-radius:var(--radius);overflow:hidden;border:1px solid var(--line);box-shadow:var(--shadow)}
@@ -260,43 +314,47 @@ ol.poilist b{color:var(--sea);white-space:nowrap;font-size:12.5px;margin-right:8
   <div class='metachips'>__META_CHIPS__</div>
 </div></header>
 <div class='container'>
-  <div class='topbar'>
-    <button class='pill on' data-panel='trip'>📅 行程</button>
-    <button class='pill' data-panel='stays'>🏨 住宿推荐</button>
-    <button class='pill' data-panel='spots'>📍 景点指南</button>
-    <button class='pill' data-panel='food'>🍜 餐饮指南</button>
-    <button class='pill' data-panel='exp'>🎨 特色体验</button>
-    <button class='pill' data-panel='prep'>🎒 出发前准备</button>
-    <button class='pill' data-panel='tips'>⚠️ 旅行提醒</button>
-    <button class='pill' data-panel='srcs'>📚 资料来源</button>
-    <button class='pill' data-panel='import'>📦 导入路线</button>
+  <div class='topbar' role='tablist' aria-label='栏目导航'>
+    <button class='pill on' id='tab-trip' role='tab' aria-selected='true' aria-controls='panel-trip' data-panel='trip'>📅 行程</button>
+    <button class='pill' id='tab-stays' role='tab' aria-selected='false' aria-controls='panel-stays' data-panel='stays'>🏨 住宿推荐</button>
+    <button class='pill' id='tab-spots' role='tab' aria-selected='false' aria-controls='panel-spots' data-panel='spots'>📍 景点指南</button>
+    <button class='pill' id='tab-food' role='tab' aria-selected='false' aria-controls='panel-food' data-panel='food'>🍜 餐饮指南</button>
+    <button class='pill' id='tab-exp' role='tab' aria-selected='false' aria-controls='panel-exp' data-panel='exp'>🎨 特色体验</button>
+    <button class='pill' id='tab-prep' role='tab' aria-selected='false' aria-controls='panel-prep' data-panel='prep'>🎒 出发前准备</button>
+    <button class='pill' id='tab-tips' role='tab' aria-selected='false' aria-controls='panel-tips' data-panel='tips'>⚠️ 旅行提醒</button>
+    <button class='pill' id='tab-srcs' role='tab' aria-selected='false' aria-controls='panel-srcs' data-panel='srcs'>📚 资料来源</button>
+    <button class='pill' id='tab-import' role='tab' aria-selected='false' aria-controls='panel-import' data-panel='import'>📦 导入路线</button>
   </div>
   <div class='grid'>
     <div class='col-content'>
-      <div id='panel-trip' class='panel active'>__DAYCARDS__
+      <div id='panel-trip' class='panel active' role='tabpanel' aria-labelledby='tab-trip'>__DAYCARDS__
+        <div id='restorehint' class='editable-hint' role='status' aria-live='polite' style='display:none'></div>
         <div class='editable-hint'>✏️ 行程可编辑：☰ 拖拽（或 ↑↓）调整当日顺序、支持跨天拖拽；「✕」把站点移出当日；在「景点指南 / 餐饮指南」里点 <b>+D1/+D2/+D3</b> 把任意点（含备选景点）加入某天；改动自动保存在本机浏览器，「↺ 恢复默认」一键还原。点选任意一天查看当日线路；住宿区域用紫色圈标出，不在逐日路线内。</div>
       </div>
-      <div id='panel-spots' class='panel'><h2>📍 景点指南</h2>__POIHTML__</div>
-      <div id='panel-food' class='panel'><h2>🍜 餐饮指南</h2><div class='note'>__FOOD_PLACEHOLDER__</div></div>
-      <div id='panel-stays' class='panel'><h2>🏨 住宿推荐（按区域）</h2>__HOTEL_PLACEHOLDER__</div>
-      <div id='panel-exp' class='panel'><h2>🎨 当地特色体验</h2>__EXP_PLACEHOLDER__</div>
-      <div id='panel-prep' class='panel'><h2>🎒 出发前准备</h2><div class='note'>__PREP_PLACEHOLDER__</div></div>
-      <div id='panel-tips' class='panel'><h2>⚠️ 旅行提醒</h2><div class='note'>__TIPS_PLACEHOLDER__</div></div>
-      <div id='panel-srcs' class='panel'><h2>📚 资料来源（__SRC_COUNT__ 条）</h2>__SRC_PLACEHOLDER__</div>
-      <div id='panel-import' class='panel'><h2>📦 把行程导入高德地图 / 旅行软件</h2>__IMPORT_PLACEHOLDER__</div>
+      <div id='panel-spots' class='panel' role='tabpanel' aria-labelledby='tab-spots'><h2>📍 景点指南</h2>__POIHTML__</div>
+      <div id='panel-food' class='panel' role='tabpanel' aria-labelledby='tab-food'><h2>🍜 餐饮指南</h2><div class='note'>__FOOD_PLACEHOLDER__</div></div>
+      <div id='panel-stays' class='panel' role='tabpanel' aria-labelledby='tab-stays'><h2>🏨 住宿推荐（按区域）</h2>__HOTEL_PLACEHOLDER__</div>
+      <div id='panel-exp' class='panel' role='tabpanel' aria-labelledby='tab-exp'><h2>🎨 当地特色体验</h2>__EXP_PLACEHOLDER__</div>
+      <div id='panel-prep' class='panel' role='tabpanel' aria-labelledby='tab-prep'><h2>🎒 出发前准备</h2><div class='note'>__PREP_PLACEHOLDER__</div></div>
+      <div id='panel-tips' class='panel' role='tabpanel' aria-labelledby='tab-tips'><h2>⚠️ 旅行提醒</h2><div class='note'>__TIPS_PLACEHOLDER__</div></div>
+      <div id='panel-srcs' class='panel' role='tabpanel' aria-labelledby='tab-srcs'><h2>📚 资料来源（__SRC_COUNT__ 条）</h2>__SRC_PLACEHOLDER__</div>
+      <div id='panel-import' class='panel' role='tabpanel' aria-labelledby='tab-import'><h2>📦 把行程导入高德地图 / 旅行软件</h2>__IMPORT_PLACEHOLDER__</div>
     </div>
-    <div class='col-map'><div id='mapwrap'><div class='mlegend'><i class='p'></i>当日路线 · <i class='l'></i>途经点 · <span style='color:#8b5cf6'>🏨 住宿区域</span></div><div id='mapnotice' class='mlegend' style='display:none;left:10px;top:38px;color:#a33'></div><div id='map'></div></div></div>
+    <div class='col-map'><div id='mapwrap'><div class='mlegend'><i class='p'></i>当日路线 · <i class='l'></i>途经点 · <span style='color:#8b5cf6'>🏨 住宿区域</span></div><div id='mapnotice' class='mlegend' role='status' aria-live='polite' style='display:none;left:10px;top:38px;color:#a33'></div><div id='map' role='img' aria-label='行程地图：显示当日路线与站点编号'></div></div></div>
   </div>
 </div>
-<script src='https://webapi.amap.com/maps?v=2.0&key=__AMAPKEY__&plugin=AMap.Driving,AMap.Walking,AMap.Transfer'></script>
+<script src='https://webapi.amap.com/maps?v=2.0&key=__AMAPKEY__'></script>
 <script>
 window.__DAYS__ = __MAPDAYS__;
 window.__HOTELS__ = __HOTELS_JSON__;
+window.__TRIP_ID__ = __TRIP_ID_JSON__;
 // ===== 行程状态：__DAYS__ 为唯一数据源（顺序/成员可编辑） =====
 var ENT = {};                                    // id -> {id,name,lng,lat,time}
 var ORIG = {};                                   // 初始快照，供「恢复默认」
 function escH(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function escA(s){ return escH(s).replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 function reSeq(){ for(var d in window.__DAYS__){ (window.__DAYS__[d]||[]).forEach(function(p,i){ p.seq=i+1; }); } }
+var droppedPids = 0;                             // 恢复时本页已不存在的 pid 数量
 (function initState(){
   for(var d in window.__DAYS__){ (window.__DAYS__[d]||[]).forEach(function(p){ ENT[p.id]=p; }); }
   document.querySelectorAll('.poi[data-pid]').forEach(function(el){
@@ -305,18 +363,26 @@ function reSeq(){ for(var d in window.__DAYS__){ (window.__DAYS__[d]||[]).forEac
   });
   ORIG=JSON.parse(JSON.stringify(window.__DAYS__));
   try{
-    var raw=localStorage.getItem('dayplan::'+document.title);
+    var raw=localStorage.getItem('dayplan::'+window.__TRIP_ID__);
     if(raw){ var s=JSON.parse(raw);
       if(s && s.v===1 && s.days){ for(var d2 in s.days){
         if(!window.__DAYS__[d2]) continue;
-        window.__DAYS__[d2]=(s.days[d2]||[]).map(function(x){ return ENT[x.pid]?Object.assign({},ENT[x.pid],{time:x.time||''}):null; }).filter(Boolean);
+        window.__DAYS__[d2]=(s.days[d2]||[]).map(function(x){
+          if(ENT[x.pid]) return Object.assign({},ENT[x.pid],{time:x.time||''});
+          droppedPids++; return null;
+        }).filter(Boolean);
       } }
     }
   }catch(e){}
+  if(droppedPids>0){
+    var rh=document.getElementById('restorehint');
+    if(rh){ rh.style.display='block';
+      rh.textContent='已从本机恢复上次的行程编辑，但有 '+droppedPids+' 个站点在本页已不存在（数据已更新），已自动丢弃。'; }
+  }
   reSeq();
 })();
 var mp = null;
-try{ if(window.AMap) mp = new AMap.Map('map',{zoom:11,center:[118.09,24.47]}); }catch(e){ mp=null; }
+try{ if(window.AMap) mp = new AMap.Map('map',{zoom:11,center:(__MAP_CENTER__||undefined)}); }catch(e){ mp=null; }
 if(!mp){ mapNotice('高德地图未加载（网络或 Key 域名原因）。行程编辑与各站点「导航」按钮不受影响。'); }
 // 手机端地图兜底：高德脚本加载失败 / 初始化异常时给出提示，并延迟重绘保证容器尺寸稳定
 function mapNotice(msg){ var n=document.getElementById('mapnotice'); if(n){ n.style.display='block'; n.textContent=msg; } }
@@ -350,9 +416,9 @@ function drawDay(d){
   var poly=new AMap.Polyline({path:path,strokeColor:'#0e7490',strokeWeight:6,strokeOpacity:.9,lineJoin:'round',borderWeight:2,strokeStyle:'solid'});
   poly.setMap(mp); routeLayers.push(poly);
   pts.forEach(function(p){
-    var m=new AMap.Marker({position:[p.lng,p.lat],zIndex:120,content:'<div class="seqmarker" data-name="'+p.name+'">'+p.seq+'</div>',offset:new AMap.Pixel(-14,-14)});
+    var m=new AMap.Marker({position:[p.lng,p.lat],zIndex:120,content:'<div class="seqmarker" data-name="'+escA(p.name)+'">'+p.seq+'</div>',offset:new AMap.Pixel(-14,-14)});
     m.setMap(mp); markerLayers.push(m);
-    var lb=new AMap.Text({position:[p.lng,p.lat],content:'<div class="poilabel">'+(p.seq+'. '+p.name)+'</div>',offset:new AMap.Pixel(0,12),zIndex:130});
+    var lb=new AMap.Text({position:[p.lng,p.lat],content:'<div class="poilabel">'+(p.seq+'. '+escH(p.name))+'</div>',offset:new AMap.Pixel(0,12),zIndex:130});
     lb.setMap(mp); markerLayers.push(lb);
   });
   mp.setFitView([poly]);
@@ -361,37 +427,44 @@ function renderNavbar(d, pts){
   var bar=document.getElementById('navbar'); if(!bar) return;
   var html='<div class="navhead">Day '+d+' 顺序导航 <span class="navtip">点站点直达高德 · 下一站自动前进</span></div>';
   html+='<div class="chips">';
-  pts.forEach(function(p,i){ html+='<button class="chip" data-i="'+i+'">'+p.seq+'. '+p.name+'</button>'; });
+  pts.forEach(function(p,i){ html+='<button class="chip" data-i="'+i+'">'+p.seq+'. '+escH(p.name)+'</button>'; });
   html+='</div><div class="navctl"><button id="prevStop">上一站</button><button id="nextStop">下一站</button></div>';
   bar.innerHTML=html;
   var chips=bar.querySelectorAll('.chip');
-  chips.forEach(function(c){ c.addEventListener('click',function(){ window.open(navUrl(pts[+c.dataset.i]),'_blank'); }); });
+  chips.forEach(function(c){ c.addEventListener('click',function(){ window.open(navUrl(pts[+c.dataset.i]),'_blank','noopener,noreferrer'); }); });
   var cur=0;
   function hi(i){ cur=i; chips.forEach(function(c,j){ c.classList.toggle('cur', j===i); }); }
   hi(0);
   bar.querySelector('#prevStop').addEventListener('click',function(){ if(cur>0) hi(cur-1); });
-  bar.querySelector('#nextStop').addEventListener('click',function(){ if(cur<pts.length-1){ hi(cur+1); } window.open(navUrl(pts[cur]),'_blank'); });
+  bar.querySelector('#nextStop').addEventListener('click',function(){ if(cur<pts.length-1){ hi(cur+1); } window.open(navUrl(pts[cur]),'_blank','noopener,noreferrer'); });
 }
 var dayCards=document.querySelectorAll('.daycard');
-dayCards.forEach(function(c){c.addEventListener('click',function(){activeDay=+c.dataset.day;drawDay(activeDay);});});
+dayCards.forEach(function(c){
+  c.addEventListener('click',function(){activeDay=+c.dataset.day;drawDay(activeDay);});
+  c.addEventListener('keydown',function(ev){
+    if(ev.key!=='Enter'&&ev.key!==' '&&ev.key!=='Spacebar') return;
+    if(ev.target!==c) return;                     // 不抢卡片内按钮/链接的键盘操作
+    ev.preventDefault(); activeDay=+c.dataset.day; drawDay(activeDay);
+  });
+});
 drawDay(1);
 var hotelLayer=[];
 (window.__HOTELS__||[]).forEach(function(h){
-  if(!h.lat || !mp) return;
+  if(!h.lat || !h.lng || !mp) return;
   var c=new AMap.Circle({center:[h.lng,h.lat],radius:h.radius||800,strokeColor:'#8b5cf6',strokeWeight:2,strokeOpacity:.6,fillColor:'#8b5cf6',fillOpacity:.16,zIndex:100});
   c.setMap(mp); hotelLayer.push(c);
   var m=new AMap.Marker({position:[h.lng,h.lat],zIndex:110,content:'<div class="hotelmark">🏨</div>',offset:new AMap.Pixel(-14,-14)});
   m.setMap(mp); hotelLayer.push(m);
-  var lb=new AMap.Text({position:[h.lng,h.lat],content:'<div class="poilabel" style="border-color:#e0ccff;background:#faf5ff">🏨 '+h.name+'</div>',offset:new AMap.Pixel(0,16),zIndex:115});
+  var lb=new AMap.Text({position:[h.lng,h.lat],content:'<div class="poilabel" style="border-color:#e0ccff;background:#faf5ff">🏨 '+escH(h.name)+'</div>',offset:new AMap.Pixel(0,16),zIndex:115});
   lb.setMap(mp); hotelLayer.push(lb);
-  var _h=(function(hn){ return function(){ window.open('https://uri.amap.com/navigation?to='+h.lng+','+h.lat+','+encodeURIComponent(hn)+'&mode=car&callnative=1','_blank'); }; })(h.name);
+  var _h=(function(hn){ return function(){ window.open('https://uri.amap.com/navigation?to='+h.lng+','+h.lat+','+encodeURIComponent(hn)+'&mode=car&callnative=1','_blank','noopener,noreferrer'); }; })(h.name);
   m.on('click',_h); lb.on('click',_h); c.on('click',_h);
 });
 // ===== 行程编辑器：顺序调整 / 跨天移动 / 任意点加入某天 =====
 function saveState(){ try{
   var s={v:1,days:{}};
   for(var d in window.__DAYS__){ s.days[d]=(window.__DAYS__[d]||[]).map(function(p){ return {pid:p.id,time:p.time||''}; }); }
-  localStorage.setItem('dayplan::'+document.title, JSON.stringify(s));
+  localStorage.setItem('dayplan::'+window.__TRIP_ID__, JSON.stringify(s));
 }catch(e){} }
 function refreshChips(){
   document.querySelectorAll('.addbtn').forEach(function(b){
@@ -409,9 +482,9 @@ function renderDayList(d){
   }else{
     ol.innerHTML=arr.map(function(p,i){
       var time=p.time?"<b>"+escH(p.time)+"</b>":"<b style='color:#b9c6cd'>时间自定</b>";
-      return "<li data-idx='"+i+"' data-pid='"+escH(p.id)+"'>"
+      return "<li data-idx='"+i+"' data-pid='"+escA(p.id)+"'>"
         +"<span class='drag' title='拖拽排序（可跨天）'>☰</span>"+time
-        +" <a class='nm' href='"+navUrl(p)+"' target='_blank'>"+(i+1)+". "+escH(p.name)+"</a>"
+        +" <a class='nm' href='"+escA(navUrl(p))+"' target='_blank' rel='noopener noreferrer'>"+(i+1)+". "+escH(p.name)+"</a>"
         +"<span class='ops'>"
         +"<button data-op='up' title='上移'>↑</button>"
         +"<button data-op='down' title='下移'>↓</button>"
@@ -497,7 +570,8 @@ document.addEventListener('pointercancel',function(){ pdragFinish(false); });
 })();
 var btns=document.querySelectorAll('.topbar .pill');
 btns.forEach(function(b){b.addEventListener('click',function(){
-  btns.forEach(function(x){x.classList.remove('on')});b.classList.add('on');
+  btns.forEach(function(x){x.classList.remove('on');x.setAttribute('aria-selected','false');});
+  b.classList.add('on');b.setAttribute('aria-selected','true');
   document.querySelectorAll('.panel').forEach(function(p){p.classList.remove('active')});
   document.getElementById('panel-'+b.dataset.panel).classList.add('active');
   // 地图与顺序导航仅在「行程」栏显示；其他栏目隐藏地图列让内容占满
@@ -510,23 +584,69 @@ btns.forEach(function(b){b.addEventListener('click',function(){
 <div id='navbar'></div>
 </body></html>"""
 
-def fill_demo(build=True):
+_KEY_WARNED = False
+
+
+def _amap_key_guard(strict=False):
+    """Key 为空时向 stderr 告警（页面仍可构建，地图区走 #mapnotice 降级提示）；
+    strict=True（命令行入口）且处于 CI 时直接失败，避免静默发布无地图站点。
+    注意：CI 判定只在 __main__ 里生效，模块导入与 fill_demo() 调用保持无副作用（测试可用）。"""
+    global _KEY_WARNED
+    if AMAP_JKEY:
+        return
+    if not _KEY_WARNED:
+        _KEY_WARNED = True
+        print("警告：未设置环境变量 AMAP_JS_KEY，页面将不加载高德地图（地图区域显示降级提示）。",
+              file=sys.stderr)
+    if strict and os.environ.get("CI"):
+        print("CI 环境缺少 AMAP_JS_KEY secret，请到仓库 Settings → Secrets 添加", file=sys.stderr)
+        sys.exit(1)
+
+
+def _inject_runtime(html, trip_id, map_center):
+    """注入运行期占位符：行程 ID（localStorage 键）、地图初始中心、高德脚本。"""
+    html = html.replace("__TRIP_ID_JSON__", _json_for_script(trip_id))
+    html = html.replace("__MAP_CENTER__", _json_for_script(map_center))
+    html = html.replace("__AMAPKEY__", urllib.parse.quote(AMAP_JKEY, safe=""))
+    if not AMAP_JKEY:
+        # 无 Key 时不加载高德脚本；地图区由 JS 走 #mapnotice 降级提示
+        html = re.sub(r"<script src='https://webapi\.amap\.com/maps[^>]*></script>", "", html)
+    return html
+
+
+def _trip_id(meta, fpath):
+    """稳定的行程 ID（localStorage 键用）：meta.slug + meta.dates[0]；
+    slug 缺失时退回文件名，保证不同行程的编辑状态互不串。"""
+    slug = str(meta.get("slug") or "").strip()
+    if not slug:
+        slug = os.path.splitext(os.path.basename(fpath))[0]
+    dates = meta.get("dates") or []
+    first = str(dates[0]) if dates else ""
+    return f"{slug}-{first}" if first else slug
+
+
+def _map_center(by_id, itinerary, hotel_pts):
+    """地图初始中心：首日第一个有坐标的点；没有则取住宿点中心；都没有返回 None。"""
+    for d in sorted(itinerary):
+        for it in itinerary[d].get("items", []) or []:
+            p = by_id.get(it.get("poiId"))
+            if p and p.get("lng") and p.get("lat"):
+                return [p["lng"], p["lat"]]
+    if hotel_pts:
+        n = len(hotel_pts)
+        return [sum(h["lng"] for h in hotel_pts) / n, sum(h["lat"] for h in hotel_pts) / n]
+    return None
+
+
+def fill_demo():
     global _NDAYS
+    _amap_key_guard()
     files = glob.glob(os.path.join(TRIP_DIR, "trip-*.json"))
-    # 多行程并存时的渲染顺序（决定 index.html 最终显示哪个行程）：
-    #   meta.primary=true 的最后渲染；否则按出发日期升序（日期最新者最后渲染胜出）
-    def _render_order(fpath):
-        try:
-            meta = json.load(open(fpath, encoding="utf-8")).get("meta", {})
-        except Exception:
-            return (0, "")
-        return (1 if meta.get("primary") else 0, (meta.get("dates") or [""])[-1])
     files.sort(key=_render_order)
     if not files:
         # 模板模式：无行程数据时输出说明页
         os.makedirs(SITE_DIR, exist_ok=True)
-        html = HTML_TEMPLATE.replace("__AMAPKEY__", AMAP_JKEY) \
-            .replace("__TITLE__", "旅行规划模板") \
+        html = HTML_TEMPLATE.replace("__TITLE__", "旅行规划模板") \
             .replace("__SUBTITLE__", "还没有行程数据：请让 Agent 按 travel-research 流程生成 data/trips/trip-*.json 后重新运行本脚本") \
             .replace("__META_CHIPS__", "") \
             .replace("__DAYCARDS__", "<div class='card note'>没有可显示的行程。⌛ 使用方法见仓库 README：配置高德 Key → Agent 调研 → scripts/amap/route_fill.py → export_routes.py → 本脚本构建。</div>") \
@@ -537,93 +657,124 @@ def fill_demo(build=True):
             .replace("__PREP_PLACEHOLDER__", "—").replace("__TIPS_PLACEHOLDER__", "—") \
             .replace("__SRC_PLACEHOLDER__", "—").replace("__SRC_COUNT__", "0") \
             .replace("__IMPORT_PLACEHOLDER__", "—")
+        html = _inject_runtime(html, "template", None)
         with open(os.path.join(SITE_DIR, "index.html"), "w", encoding="utf-8") as f:
             f.write(html)
         print("模板模式：无 trip 数据，已生成说明页")
         return
 
-    def _wants_primary(fpath):
-        try:
-            return bool(json.load(open(fpath, encoding="utf-8")).get("meta", {}).get("primary"))
-        except Exception:
-            return False
-
     _primaries = [f for f in files if _wants_primary(f)]
     # index.html 归属：有 primary 时取排序最后的一个；都没有 primary 则取排序最后者（沿用「最新者占主页」旧行为）
     _index_file = _primaries[-1] if _primaries else files[-1]
     for f in files:
-        trip = json.load(open(f, encoding="utf-8"))
+        trip = _load_trip(f)
         os.makedirs(SITE_DIR, exist_ok=True)
-        title = trip["meta"]["destination"]
-        slug = trip["meta"].get("slug", "")
-        subtitles = f"{title} · {trip['meta']['days']}天 · 出发{trip['meta']['departureCity']} · {trip['meta']['travelers']} · {'/'.join(trip['meta']['preferences'])}"
+        meta = trip["meta"]
+        title = meta["destination"]
+        slug = meta.get("slug", "")
+        dates = meta["dates"]
+        prefs = meta.get("preferences") or []
+        subtitles = (f"{title} · {meta['days']}天 · 出发{meta.get('departureCity','')} "
+                     f"· {meta.get('travelers','')} · {'/'.join(str(x) for x in prefs)}")
         metachips = "".join(
             f"<span class='metachip'><b>{esc(k)}</b> {esc(v)}</span>"
             for k, v in [
-                ("游玩", f"{trip['meta']['days']} 天"),
-                ("日期", trip['meta']['dates'][0] + " ~ " + trip['meta']['dates'][-1]),
-                ("出发", trip['meta']['departureCity']),
-                ("人数", trip['meta']['travelers']),
-                ("预算", trip['meta']['budget']),
+                ("游玩", f"{meta['days']} 天"),
+                ("日期", str(dates[0]) + " ~ " + str(dates[-1])),
+                ("出发", meta.get("departureCity", "")),
+                ("人数", meta.get("travelers", "")),
+                ("预算", meta.get("budget", "")),
             ])
-        if trip["meta"].get("preferences"):
-            metachips += "<span class='metachip'><b>偏好</b> " + esc(" / ".join(trip['meta']['preferences'])) + "</span>"
-        metachips += "<span class='metachip'><b>节奏</b> " + esc(trip['meta'].get('pace', '')) + "</span>"
-        by_id = {p["id"]: p for p in trip["pois"]}
-        by_id.update({p["id"]: p for p in trip.get("restaurants", [])})
-        by_id.update({p["id"]: p for p in trip.get("hotels", [])})
-        itinerary = {int(d["day"]): d for d in trip["itinerary"]}
+        if prefs:
+            metachips += "<span class='metachip'><b>偏好</b> " + esc(" / ".join(str(x) for x in prefs)) + "</span>"
+        metachips += "<span class='metachip'><b>节奏</b> " + esc(meta.get('pace', '')) + "</span>"
+        pois = trip["pois"]
+        restaurants = trip.get("restaurants") or []
+        experiences = trip.get("experiences") or []
+        hotels = trip.get("hotels") or []
+        by_id = {p.get("id"): p for p in pois if isinstance(p, dict) and p.get("id")}
+        by_id.update({p.get("id"): p for p in restaurants if isinstance(p, dict) and p.get("id")})
+        by_id.update({p.get("id"): p for p in hotels if isinstance(p, dict) and p.get("id")})
+        itinerary = {}
+        for d in trip["itinerary"]:
+            if not isinstance(d, dict) or d.get("day") is None:
+                continue
+            try:
+                itinerary[int(d["day"])] = d
+            except (TypeError, ValueError):
+                print(f"警告：{f} 里有 day 字段不是数字的日程条目，已跳过", file=sys.stderr)
         _NDAYS = len(itinerary)
         # 把 source 挂到 pois
-        srcmap = {s["id"]: s for s in trip.get("sources", [])}
-        for p in trip["pois"]:
-            p["sources"] = [srcmap[sid] for sid in p.get("sourceIds", []) if sid in srcmap]
-        # 各栏目内容的占位
-        prep_html = "\n".join(f"• <b>{esc(b['item'])}</b>：{esc(b['how'])}（{esc(b['deadline'])}）" for b in trip["tips"]["bookings"])
-        ts_html = "\n".join(f"• {esc(t['line'])} — {esc(t['note'])}" for t in trip["tips"]["transportSchedules"])
-        tips_html = "<h3>天气与打包</h3>· " + esc(trip["tips"]["weather"]["advice"]) + "<br>" + " / ".join(esc(x) for x in trip["tips"]["packing"]) + "<h3>需预约</h3>" + prep_html + "<h3>本地交通</h3>" + ts_html + "<h3>安全/风俗</h3>" + "<br>".join("· "+esc(x) for x in trip["tips"]["safety"]+trip["tips"]["customs"])
-        food_html = " / ".join(f"{esc(r['name'])}（{esc(r['type'])}，约¥{r['avgPrice']}）" for r in trip["restaurants"])
-        r_html = "\n".join(poi_card({**r, "category": "restaurant", "address": r.get("area", ""), "ticketPrice": f"人均约¥{r.get('avgPrice')}", "openHours": r.get("dianpingKeyword",""), "sources": [srcmap[sid] for sid in r.get("sourceIds", []) if sid in srcmap]}, route_url()) for r in trip["restaurants"])
-        exp_html = "\n".join(f"<div class='card'><h3>{esc(e['name'])}</h3><div class='meta'>{esc(e.get('where',''))} · {esc(e.get('durationMin',''))}分钟 · {esc(e.get('price',''))}</div><p>{esc('需预约' if e.get('bookingRequired') else '无需预约')}{' · 预约入口:'+esc(e.get('bookingLink','')) if e.get('bookingLink') else ''} · 适合：{esc(e.get('bestFor',''))}</p></div>" for e in trip["experiences"])
+        srcmap = {s.get("id"): s for s in (trip.get("sources") or []) if isinstance(s, dict) and s.get("id")}
+        for p in pois:
+            p["sources"] = [srcmap[sid] for sid in (p.get("sourceIds") or []) if sid in srcmap]
+        # 各栏目内容的占位（可选字段缺失时用空默认值继续）
+        tips = trip.get("tips") or {}
+        bookings = tips.get("bookings") or []
+        ts_list = tips.get("transportSchedules") or []
+        weather_advice = (tips.get("weather") or {}).get("advice", "")
+        packing = tips.get("packing") or []
+        safety = tips.get("safety") or []
+        customs = tips.get("customs") or []
+        prep_html = "\n".join(f"• <b>{esc(b.get('item',''))}</b>：{esc(b.get('how',''))}（{esc(b.get('deadline',''))}）" for b in bookings)
+        ts_html = "\n".join(f"• {esc(t.get('line',''))} — {esc(t.get('note',''))}" for t in ts_list)
+        tips_html = ("<h3>天气与打包</h3>· " + esc(weather_advice) + "<br>"
+                     + " / ".join(esc(x) for x in packing)
+                     + "<h3>需预约</h3>" + prep_html + "<h3>本地交通</h3>" + ts_html
+                     + "<h3>安全/风俗</h3>" + "<br>".join("· " + esc(x) for x in list(safety) + list(customs)))
+        food_html = " / ".join(f"{esc(r.get('name',''))}（{esc(r.get('type',''))}，约¥{esc(r.get('avgPrice',''))}）" for r in restaurants)
+        r_html = "\n".join(poi_card({**r, "category": "restaurant", "address": r.get("area", ""), "ticketPrice": f"人均约¥{r.get('avgPrice','')}", "openHours": r.get("dianpingKeyword", ""), "sources": [srcmap[sid] for sid in (r.get("sourceIds") or []) if sid in srcmap]}, route_url()) for r in restaurants)
+        exp_html = "\n".join(f"<div class='card'><h3>{esc(e.get('name',''))}</h3><div class='meta'>{esc(e.get('where',''))} · {esc(e.get('durationMin',''))}分钟 · {esc(e.get('price',''))}</div><p>{esc('需预约' if e.get('bookingRequired') else '无需预约')}{' · 预约入口:'+esc(e.get('bookingLink','')) if e.get('bookingLink') else ''} · 适合：{esc(e.get('bestFor',''))}</p></div>" for e in experiences)
         # 住宿推荐：卡片 + 地图常显数据
         hotel_cards = []
         hotel_pts = []
-        for h in trip.get("hotels", []):
-            if not h.get("lng"):
+        for h in hotels:
+            if not (h.get("lng") and h.get("lat")):
                 continue
-            hotel_pts.append({"name": h["name"], "lng": h["lng"], "lat": h["lat"], "radius": h.get("radius", 800)})
+            hname = str(h.get("name", ""))
+            hotel_pts.append({"name": hname, "lng": h["lng"], "lat": h["lat"], "radius": h.get("radius", 800)})
             badge = " ⭐推荐" if h.get("recommend") else ""
-            srcs = "".join(f"<a href='{esc(s.get('url',''))}' target='_blank'>📎 {esc((s.get('title') or s.get('id'))[:30])}</a>" for s in [srcmap.get(sid) for sid in h.get("sourceIds", []) if srcmap.get(sid)])
-            nav = f"<a class='nav' href='{route_url().format(to=f"{h['lng']},{h['lat']},{urllib.parse.quote(h['name'])}")}' target='_blank'>🧭 高德导航</a>"
+            srcs = "".join(_src_link(srcmap[sid], 30, "📎 ") for sid in (h.get("sourceIds") or []) if sid in srcmap)
+            nav = _nav_html(h, route_url())
             if h.get("poiId"):
-                fav = f"<a class='nav' style='background:#b06ae0' href='https://uri.amap.com/poidetail?poiid={urllib.parse.quote(h['poiId'])}&callnative=1&src=travelsite' target='_blank'>⭐ 收藏</a>"
+                fav = (f"<a class='nav' style='background:#b06ae0' href='https://uri.amap.com/poidetail?poiid="
+                       f"{urllib.parse.quote(str(h['poiId']))}&callnative=1&src=travelsite' target='_blank' "
+                       f"rel='noopener noreferrer'>⭐ 收藏</a>")
             else:
-                fav = f"<a class='nav' style='background:#b06ae0' href='https://uri.amap.com/marker?position={h['lng']},{h['lat']}&name={urllib.parse.quote(h['name'])}&src=travelsite&coordinate=gaode' target='_blank'>📍 详情</a>"
+                fav = (f"<a class='nav' style='background:#b06ae0' href='https://uri.amap.com/marker?position="
+                       f"{h['lng']},{h['lat']}&name={urllib.parse.quote(hname)}&src=travelsite&coordinate=gaode' "
+                       f"target='_blank' rel='noopener noreferrer'>📍 详情</a>")
             best = f"<div class='meta'>适合：{esc(h.get('bestFor',''))} · {esc(h.get('priceRange',''))}</div>"
             subs = ""
             if h.get("subHotels"):
                 subs = "<div class='meta' style='color:#7b56a0'>候选示例：</div><p style='font-size:13px;color:#556'>" + " / ".join(esc(x) for x in h["subHotels"]) + "</p>"
-            hotel_cards.append(f"<article class='poi'><h3>🏠 {esc(h['name'])}{badge} <span class='src'>{esc('区域')}</span></h3>"
+            hotel_cards.append(f"<article class='poi'><h3>🏠 {esc(hname)}{badge} <span class='src'>{esc('区域')}</span></h3>"
                                f"<div class='meta'>{esc(h.get('area',''))}</div>{best}"
                                f"<p>{esc(h.get('notes',''))}</p>{subs}"
                                f"<div class='actions'>{nav} {fav}</div><div class='sources'>{srcs}</div></article>")
         hotels_html = "\n".join(hotel_cards) if hotel_cards else "<div class='note'>暂无住宿推荐数据。</div>"
-        hotels_json = json.dumps(hotel_pts, ensure_ascii=False)
-        html = HTML_TEMPLATE.replace("__AMAPKEY__", AMAP_JKEY).replace("__TITLE__", esc(title)).replace("__SUBTITLE__", esc(subtitles)).replace("__META_CHIPS__", metachips).replace("__POIHTML__", "\n".join(poi_card(p, route_url()) for p in trip["pois"]))
+        hotels_json = _json_for_script(hotel_pts)
+        html = (HTML_TEMPLATE.replace("__TITLE__", esc(title)).replace("__SUBTITLE__", esc(subtitles))
+                .replace("__META_CHIPS__", metachips)
+                .replace("__POIHTML__", "\n".join(poi_card(p, route_url()) for p in pois)))
         # 逐日卡片
         daycards = []
         for d in sorted(itinerary):
             day = itinerary[d]
             blocks = []
-            for it in day.get("items", []):
+            for it in day.get("items", []) or []:
                 p = by_id.get(it.get("poiId"))
                 if not p:
                     continue
-                blocks.append(f"<li><b>{esc(it.get('time',''))}</b> {esc(p['name'])}<a class='nav-mini' href='{route_url().format(to=f"{p['lng']},{p['lat']},{urllib.parse.quote(p['name'])}")}'>导航</a></li>")
-            dr = day.get("dailyRoute", {})
-            routeinfo = " / ".join([str(x) for x in [f"约{dr.get('distanceKm')} km", f"约{dr.get('durationMin')} min", dr.get('mode')] if x])
+                blocks.append(f"<li><b>{esc(it.get('time',''))}</b> {esc(p.get('name',''))}"
+                              f"{_nav_html(p, route_url(), cls='nav-mini', label='导航', missing_label='待回填坐标')}</li>")
+            dr = day.get("dailyRoute") or {}
+            routeinfo = " / ".join([str(x) for x in [
+                f"约{dr['distanceKm']} km" if dr.get("distanceKm") is not None else "",
+                f"约{dr['durationMin']} min" if dr.get("durationMin") is not None else "",
+                dr.get('mode')] if x])
             daycards.append(f"""
-            <section class='daycard' id='day-{d}' data-day='{d}'>
+            <section class='daycard' id='day-{d}' data-day='{d}' tabindex='0'>
               <div class='dayhead'>
                 <div class='daynum'>D{d}</div>
                 <div class='dh-txt'>
@@ -641,39 +792,51 @@ def fill_demo(build=True):
             out = {}
             for d in sorted(itinerary):
                 pts = []
-                for it in itinerary[d].get("items", []):
+                for it in itinerary[d].get("items", []) or []:
                     p = by_id.get(it.get("poiId"))
-                    if p and p.get("lat"):
-                        pts.append({"id": p["id"], "name": p["name"], "lng": p["lng"], "lat": p["lat"], "time": it.get("time", "")})
+                    if p and p.get("lng") and p.get("lat"):
+                        pts.append({"id": p.get("id", ""), "name": p.get("name", ""),
+                                    "lng": p["lng"], "lat": p["lat"], "time": it.get("time", "")})
                 out[d] = pts
             return out
-        html = html.replace("__MAPDAYS__", json.dumps(mkmapdays(), ensure_ascii=False))
-        html = html.replace("__POIHTML__", "\n".join(poi_card(p, route_url()) for p in trip["pois"]))
-        html = html.replace("__FOOD_PLACEHOLDER__", food_html + "<p style='margin-top:8px'>共 " + str(len(trip["restaurants"])) + " 家候选（坐标来自高德 POI，人均为估算）</p><div style='margin-top:10px'>" + r_html + "</div>")
+        html = html.replace("__MAPDAYS__", _json_for_script(mkmapdays()))
+        html = html.replace("__FOOD_PLACEHOLDER__", food_html + "<p style='margin-top:8px'>共 " + str(len(restaurants)) + " 家候选（坐标来自高德 POI，人均为估算）</p><div style='margin-top:10px'>" + r_html + "</div>")
         html = html.replace("__EXP_PLACEHOLDER__", exp_html)
         html = html.replace("__HOTEL_PLACEHOLDER__", hotels_html)
         html = html.replace("__HOTELS_JSON__", hotels_json)
         html = html.replace("__PREP_PLACEHOLDER__", prep_html + "<h3>本地交通</h3>" + ts_html)
         html = html.replace("__TIPS_PLACEHOLDER__", tips_html)
         # 资料来源面板
-        vids = [s for s in trip.get("sources", []) if s.get("type") == "video"]
-        posts = [s for s in trip.get("sources", []) if s.get("type") == "post"]
+        all_sources = [s for s in (trip.get("sources") or []) if isinstance(s, dict)]
+        vids = [s for s in all_sources if s.get("type") == "video"]
+        posts = [s for s in all_sources if s.get("type") == "post"]
         def src_rows(group):
-            return "\n".join(f"<li><a href='{esc(s.get('url',''))}' target='_blank'>{esc((s.get('title') or s.get('id'))[:46])}</a> <span style='color:#8895a5'>{esc(s.get('author',''))} {esc('♥'+str(s.get('likes'))) if s.get('likes') else ''}{esc(' · '+str(s.get('play'))) if s.get('play') else ''}</span></li>" for s in group)
+            # href 走 _safe_url 白名单：非 http(s)（含相对路径 / javascript: / data:）降级为不可点击文本
+            return "\n".join(f"<li>{_src_link(s, 46)} <span style='color:#5f6f7d'>{esc(s.get('author',''))} {esc('♥'+str(s.get('likes'))) if s.get('likes') else ''}{esc(' · '+str(s.get('play'))) if s.get('play') else ''}</span></li>" for s in group)
         src_html = f"<h3>B站视频（{len(vids)}）</h3><ol class='poilist'>{src_rows(vids)}</ol><h3>小红书帖子（{len(posts)}）</h3><ol class='poilist'>{src_rows(posts)}</ol>"
-        html = html.replace("__SRC_PLACEHOLDER__", src_html).replace("__SRC_COUNT__", str(len(trip.get("sources", []))))
+        html = html.replace("__SRC_PLACEHOLDER__", src_html).replace("__SRC_COUNT__", str(len(all_sources)))
         # 导入路线面板（分日 KML/GPX + 逐段导航 + 说明）
         import_html = []
         EXP = os.path.join(SITE_DIR, "export")
+        _slug_warned = False
         def files_list(kind):
+            """只读列出 site/export/ 里属于本行程的导出物。
+            slug 为空时无法精确匹配 —— 明确警告并给出可见提示，不退回「列出所有行程的文件」。"""
+            nonlocal _slug_warned
+            if not slug:
+                if not _slug_warned:
+                    _slug_warned = True
+                    print(f"警告：{f} 的 meta.slug 为空，无法精确匹配 site/export/ 导出物，导入面板不列出文件",
+                          file=sys.stderr)
+                return "<span class='note'>本行程缺少 meta.slug，无法匹配导出物。</span>"
             rows = []
-            if os.path.isdir(EXP):
+            if os.path.isdir(EXP):  # 只读：只 listdir + getsize，绝不删除/覆盖导出物
                 for fn in sorted(os.listdir(EXP)):
                     if kind and not fn.endswith(kind): continue
                     if not fn.endswith((".kml", ".gpx")): continue
-                    if slug and not re.match(rf"^trip-{re.escape(slug)}(?:-day\d+)?\.", fn): continue  # 只列当前行程的导出物
+                    if not re.match(rf"^trip-{re.escape(slug)}(?:-day\d+)?\.", fn): continue  # 只列当前行程的导出物
                     size = os.path.getsize(os.path.join(EXP, fn)) // 1024
-                    rows.append(f"<a class='nav' style='margin:3px 8px 3px 0' href='export/{fn}' download>⬇️ {fn}（{size}KB）</a>")
+                    rows.append(f"<a class='nav' style='margin:3px 8px 3px 0' href='export/{esc(fn)}' download>⬇️ {esc(fn)}（{size}KB）</a>")
             return "".join(rows)
         # 分日 KML/GPX + 总的
         import_html.append("<h3>① 把路线图存进高德（KML 分日 / GPX 通用）</h3>")
@@ -684,50 +847,65 @@ def fill_demo(build=True):
         import_html.append("<h3>② 逐段导航（每段一个高德入口）</h3>")
         for d in sorted(itinerary):
             pts = []
-            for it in itinerary[d].get("items", []):
+            for it in itinerary[d].get("items", []) or []:
                 p = by_id.get(it.get("poiId"))
-                if p and p.get("lat"):
+                if p and p.get("lng") and p.get("lat"):
                     pts.append(p)
             if len(pts) < 2: continue
             import_html.append(f"<div class='card' style='padding:10px'><b>Day{d} · {esc(itinerary[d].get('date',''))}</b>")
             import_html.append("<ol class='poilist' style='font-size:13px'>")
             for i in range(len(pts) - 1):
                 a, b = pts[i], pts[i + 1]
-                uri = (f"https://uri.amap.com/navigation?from={a['lng']},{a['lat']},{urllib.parse.quote(a['name'])}"
-                       f"&to={b['lng']},{b['lat']},{urllib.parse.quote(b['name'])}&mode=car&callnative=1")
-                import_html.append(f"<li><b>{i+1}. {esc(a['name'])}</b> → <b>{i+2}. {esc(b['name'])}</b> "
-                                   f"<a href='{uri}' target='_blank'>🚗 高德导航</a></li>")
+                an, bn = str(a.get('name', '')), str(b.get('name', ''))
+                uri = (f"https://uri.amap.com/navigation?from={a['lng']},{a['lat']},{urllib.parse.quote(an)}"
+                       f"&to={b['lng']},{b['lat']},{urllib.parse.quote(bn)}&mode=car&callnative=1")
+                import_html.append(f"<li><b>{i+1}. {esc(an)}</b> → <b>{i+2}. {esc(bn)}</b> "
+                                   f"<a href='{esc(uri)}' target='_blank' rel='noopener noreferrer'>🚗 高德导航</a></li>")
             import_html.append("</ol></div>")
-        # 每日整线（起终点）+ QR
         # ③ 收藏到高德（官方可行方式：详情页逐点收藏）
         import_html.append("<h3>③ 📌 把点位收藏进高德（官方方式，逐点确认）</h3>")
         import_html.append("<p style='color:#556;font-size:13px'>高德不允许第三方直接写入收藏夹；官方支持的做法是：点下面的按钮 → 高德打开该地点<b>详情页</b> → 点信息卡的<b>⭐ 收藏</b>按钮（需登录高德账号，收藏会同步到手机）。逐点点完即全部入你的收藏。</p>")
         fav_points = []
         for grp_key in ("pois", "hotels", "restaurants"):
-            for p in trip.get(grp_key, []):
-                if not p.get("lng"):
+            for p in (trip.get(grp_key) or []):
+                if not (p.get("lng") and p.get("lat")):
                     continue
-                nm = p["name"]
+                nm = str(p.get("name", ""))
                 pid = p.get("poiId") or ""
                 if pid:
-                    uri = f"https://uri.amap.com/poidetail?poiid={urllib.parse.quote(pid)}&callnative=1&src=travelsite"
-                    btn = f"<a href='{uri}' target='_blank'>⭐ 收藏：{esc(nm)}</a>"
+                    uri = f"https://uri.amap.com/poidetail?poiid={urllib.parse.quote(str(pid))}&callnative=1&src=travelsite"
+                    btn = f"<a href='{esc(uri)}' target='_blank' rel='noopener noreferrer'>⭐ 收藏：{esc(nm)}</a>"
                 else:
                     uri = f"https://uri.amap.com/marker?position={p['lng']},{p['lat']}&name={urllib.parse.quote(nm)}&src=travelsite&coordinate=gaode"
-                    btn = f"<a href='{uri}' target='_blank'>📍 查看：{esc(nm)}（无POI_ID，打开标注页）</a>"
+                    btn = f"<a href='{esc(uri)}' target='_blank' rel='noopener noreferrer'>📍 查看：{esc(nm)}（无POI_ID，打开标注页）</a>"
                 fav_points.append(f"<li>{btn}</li>")
         import_html.append(f"<ol class='poilist' style='font-size:13px'>{''.join(fav_points)}</ol>")
-        import_html.append("<p style='color:#8895a5;font-size:12px'>提示：坐标来自高德（GCJ-02）。KML/GPX 供导入轨迹参考；本站地图即最完整的带地名线路图；高德官方不支持第三方静默写入收藏，唯一个人侧官方路径是上面这种『详情页收藏』。</p>")
+        import_html.append("<p style='color:#5f6f7d;font-size:12px'>提示：坐标来自高德（GCJ-02）。KML/GPX 供导入轨迹参考；本站地图即最完整的带地名线路图；高德官方不支持第三方静默写入收藏，唯一个人侧官方路径是上面这种『详情页收藏』。</p>")
         html = html.replace("__IMPORT_PLACEHOLDER__", "".join(import_html))
         # 多方案并存：主页（index.html）归 _index_file；其余行程各输出 <slug>-<日期>.html 独立页，互不覆盖
         if f == _index_file:
             out_name = "index.html"
         else:
-            out_name = f"{trip['meta'].get('slug', 'trip')}-{(trip['meta'].get('dates') or ['x'])[0]}.html"
-        with open(os.path.join(SITE_DIR, out_name), "w", encoding="utf-8") as fh:
+            out_name = f"{meta.get('slug', 'trip')}-{dates[0]}.html"
+        # 注入运行期占位符（行程 ID / 地图中心 / 高德 Key）。
+        # 缺这一行会让页面残留未替换的占位符：高德脚本 404、window.__TRIP_ID__ 抛
+        # ReferenceError 导致整块前端 JS 挂掉、地图中心 undefined。
+        html = _inject_runtime(html, _trip_id(meta, f), _map_center(by_id, itinerary, hotel_pts))
+        out_path = os.path.join(SITE_DIR, out_name)
+        if os.path.exists(out_path):
+            try:
+                with open(out_path, encoding="utf-8") as fh:
+                    _old = fh.read()
+            except Exception:
+                _old = None
+            if _old is not None and _old != html:
+                print(f"警告：{out_path} 已存在且内容不同，将被 {os.path.basename(f)} 覆盖", file=sys.stderr)
+        with open(out_path, "w", encoding="utf-8") as fh:
             fh.write(html)
-        print("站点已生成:", os.path.join(SITE_DIR, out_name))
+        print("站点已生成:", out_path)
 
 
 if __name__ == "__main__":
+    # 命令行入口才做「CI 缺 Key 就失败」的强校验；模块导入保持无副作用，方便测试。
+    _amap_key_guard(strict=True)
     fill_demo()

@@ -25,7 +25,16 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Validate trip data
+        # 数据契约校验：ERROR 级别为 0 才会通过；WARN 只打印不阻塞。
+        # 注意：本步骤不依赖任何第三方包，只用 Python 标准库 unittest。
+        run: python -m unittest discover -s tests -v
+
       - name: Build static site
+        # AMAP_JS_KEY 只允许从 GitHub Secrets 注入，源码里不得有默认值。
+        # secrets 未配置时 build_site.py 会主动 exit 1（避免静默发布无地图站点）。
+        env:
+          AMAP_JS_KEY: ${{ secrets.AMAP_JS_KEY }}
         run: python scripts/build_site.py
 
       - name: Upload artifact

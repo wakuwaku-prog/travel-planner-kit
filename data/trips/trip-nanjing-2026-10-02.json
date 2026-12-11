@@ -343,7 +343,7 @@
    "sourceIds": [
     "w04"
    ],
-   "checked": false,
+   "checked": true,
    "poiId": "B00190516B",
    "geoQuery": "紫霞湖",
    "geoFallback": "紫金山紫霞湖"
